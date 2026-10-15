@@ -41,6 +41,13 @@ namespace FinVentoryAPI.Services.Implementations
         // ════════════════════════════════════════════════════
         // CREATE  — replace your existing CreateAsync with this
         // ════════════════════════════════════════════════════
+        // Editable/deletable — Draft · PendingApproval_L* · Rejected.
+        // Confirmed / Cancelled stay locked.
+        private static bool IsEditableStatus(string status) =>
+            status == "Draft" ||
+            status == "Rejected" ||
+            status.StartsWith("PendingApproval_L");
+
         public async Task<SalesInvoiceResponseDto> CreateAsync(CreateSalesInvoiceMainDto dto)
         {
             var companyId = _common.GetCompanyId();
@@ -182,7 +189,7 @@ namespace FinVentoryAPI.Services.Implementations
 
 
         // ════════════════════════════════════════════════════
-        // UPDATE
+        // UPDATE  (Draft · PendingApproval_L* · Rejected)
         // ════════════════════════════════════════════════════
         public async Task<bool> UpdateAsync(int id, UpdateSalesInvoiceMainDto dto)
         {
@@ -206,8 +213,8 @@ namespace FinVentoryAPI.Services.Implementations
                     !x.IsDeleted);
 
             if (main == null) return false;
-            if (main.Status != "Draft")
-                throw new Exception("Only Draft invoices can be updated.");
+            if (!IsEditableStatus(main.Status))
+                throw new Exception("Only Draft, pending-approval or rejected invoices can be updated.");
 
             var oldValues = new { main.InvoiceNo, main.BusinessPartnerId, main.NetTotal, main.Status };
 
@@ -234,7 +241,9 @@ namespace FinVentoryAPI.Services.Implementations
                     RateUnit = lineDto.RateUnit,
                     DiscountRate = lineDto.DiscountRate,
                     AddisDiscountRate = lineDto.AddisDiscountRate,
-                    IsTaxIncluded = lineDto.IsTaxIncluded
+                    IsTaxIncluded = lineDto.IsTaxIncluded,
+                    DeliveryId = lineDto.DeliveryId,
+                    DeliveryDetailId = lineDto.DeliveryDetailId
                 };
                 incomingDetails.Add(await BuildDetailWithTaxAsync(
                     createDto, userId, dto.SalesStateCode, dto.BillStateCode));
@@ -252,6 +261,8 @@ namespace FinVentoryAPI.Services.Implementations
                 main.SalesAccountId = dto.SalesAccountId;
                 main.RoundOff = dto.RoundOff;
                 main.Remarks = dto.Remarks;
+                // Pending/rejected invoices re-enter the approval flow on save.
+                main.Status = "Draft";
                 main.ModifiedBy = userId;
                 main.ModifiedDate = DateTime.UtcNow;
                 main.SalesStateCode = dto.SalesStateCode;
@@ -300,6 +311,8 @@ namespace FinVentoryAPI.Services.Implementations
                         existing.CessAmount = incoming.CessAmount;
                         existing.LineTaxAmount = incoming.LineTaxAmount;
                         existing.LineTotal = incoming.LineTotal;
+                        existing.DeliveryId = incoming.DeliveryId;
+                        existing.DeliveryDetailId = incoming.DeliveryDetailId;
 
                         var existingTaxList = existing.TaxDetails?.ToList() ?? new();
                         var incomingTaxList = incoming.TaxDetails ?? new();
@@ -391,7 +404,10 @@ namespace FinVentoryAPI.Services.Implementations
 
                 await SaveChangesAsync(); // final flush — header + all detail changes
 
-                await UpdateStockLedgerAsync(main);
+                // Stock rows only when this invoice is the configured stock document
+                // (account ledger always follows the invoice)
+                if (await ShouldPostStockAsync(main.CompanyId))
+                    await UpdateStockLedgerAsync(main);
                 await UpdateAccountLedgerAsync(main);
 
                 await transaction.CommitAsync();
@@ -414,7 +430,7 @@ namespace FinVentoryAPI.Services.Implementations
         }
 
         // ════════════════════════════════════════════════════
-        // DELETE
+        // DELETE  (Draft · PendingApproval_L* · Rejected)
         // ════════════════════════════════════════════════════
         public async Task<bool> DeleteAsync(int id)
         {
@@ -436,8 +452,8 @@ namespace FinVentoryAPI.Services.Implementations
                     !x.IsDeleted);
 
             if (main == null) return false;
-            if (main.Status != "Draft")
-                throw new Exception("Only Draft invoices can be deleted.");
+            if (!IsEditableStatus(main.Status))
+                throw new Exception("Only Draft, pending-approval or rejected invoices can be deleted.");
 
             var oldValues = new { main.InvoiceNo, main.BusinessPartnerId, main.NetTotal, main.Status };
 
@@ -499,9 +515,9 @@ namespace FinVentoryAPI.Services.Implementations
             if (main.Status != "Draft")
                 throw new Exception("Only Draft invoices can be confirmed.");
 
-            // Check if approval is required
-            var approvalRequired = await _companyConfigService.GetValueAsync(companyId, "ApprovalRequired_SalesInvoice");
-            if (approvalRequired?.ToLower() == "true")
+            // Master toggle (ApprovalSystemEnabled) + per-document toggle
+            var approvalRequired = await _approvalService.IsApprovalRequiredAsync(companyId, "SalesInvoice");
+            if (approvalRequired)
             {
                 // Submit for approval instead of confirming directly
                 await _approvalService.SubmitForApprovalAsync("SalesInvoice", id);
@@ -517,8 +533,11 @@ namespace FinVentoryAPI.Services.Implementations
 
                 await SaveChangesAsync();
 
-                // Post stock and account ledger
-                await PostStockLedgerAsync(main, isReversal: false);
+                // Account ledger always posts (AR/Sales/Tax);
+                // stock only when the invoice is the configured stock document
+                // (SalesInventoryUpdateOn, default: SalesInvoice)
+                if (await ShouldPostStockAsync(companyId))
+                    await PostStockLedgerAsync(main, isReversal: false);
                 await PostAccountLedgerAsync(main, isReversal: false);
 
                 await transaction.CommitAsync();
@@ -529,6 +548,58 @@ namespace FinVentoryAPI.Services.Implementations
                     entityNo: main.InvoiceNo,
                     newValues: new { main.Status });
                 return true;
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
+        }
+
+        // ════════════════════════════════════════════════════
+        // APPROVAL HOOK — called by ApprovalService on final approve.
+        // The approval path never runs ConfirmAsync, so the stock/account
+        // postings happen here instead. Idempotent: never posts twice.
+        // ════════════════════════════════════════════════════
+        public async Task PostConfirmSideEffectsAsync(int invoiceId)
+        {
+            var companyId = _common.GetCompanyId();
+
+            var main = await _context.SalesInvoiceMains
+                .Include(m => m.Details!)
+                    .ThenInclude(d => d.TaxDetails)
+                .Include(m => m.TaxDetails)
+                .Include(m => m.BusinessPartner)
+                .FirstOrDefaultAsync(x =>
+                    x.InvoiceId == invoiceId &&
+                    x.CompanyId == companyId &&
+                    !x.IsDeleted)
+                ?? throw new Exception("Sales Invoice not found.");
+
+            if (main.Status != "Confirmed") return;
+
+            // Already posted for this voucher? (never double-post)
+            var alreadyPosted = await _context.StockLedgers.AnyAsync(x =>
+                x.CompanyId == companyId &&
+                x.VoucherType == "Sales Invoice" &&
+                x.VoucherNo == main.InvoiceNo);
+            if (alreadyPosted) return;
+
+            await using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                // Account ledger always posts (AR/Sales/Tax);
+                // stock only when the invoice is the configured stock document
+                if (await ShouldPostStockAsync(companyId))
+                    await PostStockLedgerAsync(main, isReversal: false);
+                await PostAccountLedgerAsync(main, isReversal: false);
+                await transaction.CommitAsync();
+                await _auditLog.LogAsync(
+                    module: "SalesInvoice",
+                    action: "Confirm",
+                    entityId: main.InvoiceId,
+                    entityNo: main.InvoiceNo,
+                    newValues: new { main.Status, PostedVia = "Approval" });
             }
             catch
             {
@@ -1254,6 +1325,8 @@ namespace FinVentoryAPI.Services.Implementations
                 DiscountAmount = discountAmount,
                 AddisDiscountAmount = addisDiscAmt,
                 IsTaxIncluded = lineDto.IsTaxIncluded,
+                DeliveryId = lineDto.DeliveryId,
+                DeliveryDetailId = lineDto.DeliveryDetailId,
                 TaxableAmount = taxableAmount,
                 CessRate = cessRate,
                 CessAmount = cessAmount,
@@ -1444,6 +1517,17 @@ namespace FinVentoryAPI.Services.Implementations
                 CessPostingAccount = td.CessPostingAccount?.AccountName
             };
 
+        // ════════════════════════════════════════════════════
+        // INVENTORY CONFIG (SalesInventoryUpdateOn)
+        // true → this invoice is the document that moves stock.
+        // Default when unset: SalesInvoice (invoice posts).
+        // ════════════════════════════════════════════════════
+        private async Task<bool> ShouldPostStockAsync(int companyId)
+        {
+            var mode = await _companyConfigService.GetValueAsync(companyId, "SalesInventoryUpdateOn");
+            return !string.Equals(mode, "GoodsDelivery", StringComparison.OrdinalIgnoreCase);
+        }
+
         private async Task PostStockLedgerAsync(SalesInvoiceMain main, bool isReversal)
         {
             if (main.Details == null || !main.Details.Any()) return;
@@ -1461,13 +1545,20 @@ namespace FinVentoryAPI.Services.Implementations
                 lines: lines, createdBy: (int?)main.CreatedBy);
         }
 
+        private async Task<int?> GetRoundOffAccountIdAsync(int companyId)
+        {
+            var value = await _companyConfigService.GetValueAsync(companyId, "Default.RoundOffAccount");
+            return int.TryParse(value, out var id) && id > 0 ? id : null;
+        }
+
         private async Task PostAccountLedgerAsync(SalesInvoiceMain main, bool isReversal)
         {
             var bp = main.BusinessPartner
                 ?? await _context.BusinessPartners
                     .FirstOrDefaultAsync(x => x.BusinessPartnerId == main.BusinessPartnerId);
             if (bp == null) return;
-            var lines = BuildAccountLedgerLines(main, bp, isReversal);
+            var roundOffAccountId = await GetRoundOffAccountIdAsync(main.CompanyId);
+            var lines = BuildAccountLedgerLines(main, bp, isReversal, roundOffAccountId);
             await _accountLedger.AddEntriesAsync(
                 companyId: main.CompanyId, financialYearId: main.FinYearId,
                 date: main.InvoiceDate, voucherType: "Sales Invoice",
@@ -1498,7 +1589,8 @@ namespace FinVentoryAPI.Services.Implementations
                 ?? await _context.BusinessPartners
                     .FirstOrDefaultAsync(x => x.BusinessPartnerId == main.BusinessPartnerId);
             if (bp == null) return;
-            var lines = BuildAccountLedgerLines(main, bp, isReversal: false);
+            var roundOffAccountId = await GetRoundOffAccountIdAsync(main.CompanyId);
+            var lines = BuildAccountLedgerLines(main, bp, isReversal: false, roundOffAccountId);
             await _accountLedger.UpdateEntriesAsync(
                 companyId: main.CompanyId, financialYearId: main.FinYearId,
                 date: main.InvoiceDate, voucherType: "Sales Invoice",
@@ -1507,7 +1599,7 @@ namespace FinVentoryAPI.Services.Implementations
         }
 
         private List<AccountLedgerLineDto> BuildAccountLedgerLines(
-            SalesInvoiceMain main, BusinessPartner bp, bool isReversal)
+            SalesInvoiceMain main, BusinessPartner bp, bool isReversal, int? roundOffAccountId)
         {
             var lines = new List<AccountLedgerLineDto>
             {
@@ -1554,6 +1646,20 @@ namespace FinVentoryAPI.Services.Implementations
                 AddTaxLines(t => t.CGSTPostingAccountId, t => t.CGSTAmount, "CGST");
                 AddTaxLines(t => t.SGSTPostingAccountId, t => t.SGSTAmount, "SGST");
                 AddTaxLines(t => t.CessPostingAccountId, t => t.CessAmount, "Cess");
+            }
+
+            if (main.RoundOff != 0 && roundOffAccountId is > 0)
+            {
+                // Round-off balances NetTotal rounding: opposite side of the party line
+                bool credit = (main.RoundOff > 0) != isReversal;
+                lines.Add(new AccountLedgerLineDto
+                {
+                    AccountId = roundOffAccountId!.Value,
+                    BusinessPartnerId = null,
+                    Debit = credit ? 0 : Math.Abs(main.RoundOff),
+                    Credit = credit ? Math.Abs(main.RoundOff) : 0,
+                    Remarks = $"Round Off - Sales Invoice: {main.InvoiceNo}"
+                });
             }
 
             return lines;

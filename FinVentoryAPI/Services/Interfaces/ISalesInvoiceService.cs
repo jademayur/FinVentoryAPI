@@ -19,6 +19,7 @@ namespace FinVentoryAPI.Services.Interfaces
         
         Task<bool> ConfirmAsync(int id);
         Task<bool> CancelAsync(int id);
+        Task PostConfirmSideEffectsAsync(int invoiceId);
                 
     }
 }

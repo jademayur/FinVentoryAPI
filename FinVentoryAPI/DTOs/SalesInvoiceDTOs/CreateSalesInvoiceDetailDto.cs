@@ -13,7 +13,7 @@ namespace FinVentoryAPI.DTOs.SalesInvoiceDTOs
         public string PriceType { get; set; } = string.Empty;
 
         [Required(ErrorMessage = "Quantity is required.")]
-        [Range(0.01, double.MaxValue, ErrorMessage = "Quantity must be greater than 0.")]
+        [Range(0.001, double.MaxValue, ErrorMessage = "Quantity must be greater than 0.")]
         public decimal Qty { get; set; }
 
         [Required(ErrorMessage = "Rate is required.")]

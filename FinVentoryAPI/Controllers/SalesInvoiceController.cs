@@ -200,6 +200,5 @@ namespace FinVentoryAPI.Controllers
                 return BadRequest(new { message = ex.Message });
             }
         }
-
     }
 }
