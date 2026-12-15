@@ -26,14 +26,16 @@ namespace FinVentoryAPI.Controllers
             _context = context;
         }
 
-        // Phase 1: Login
+        // Phase 1: Login (spec B1) — [AllowAnonymous] by default (no [Authorize] on this controller)
         [HttpPost("login")]
         public async Task<IActionResult> Login(LoginDto dto)
         {
             var result = await _service.LoginAsync(dto);
 
+            // ONE generic message for unknown user / inactive / wrong password —
+            // never reveal which part was wrong (identical 401 every time).
             if (result == null)
-                return Unauthorized("Invalid credentials");
+                return Unauthorized("Invalid username/email or password.");
 
             return Ok(result);
         }

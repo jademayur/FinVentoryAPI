@@ -11,6 +11,13 @@
         public string? Icon { get; set; }
         public int SortOrder { get; set; } = 0;
         public bool IsActive { get; set; } = true;
+
+        /// <summary>Angular route path (e.g. "salesinvoice"). Null = not routable / not shown in menu.</summary>
+        public string? Route { get; set; }
+
+        /// <summary>Whether this screen appears in the sidebar menu.</summary>
+        public bool ShowInMenu { get; set; } = true;
+
         public virtual MenuGroup MenuGroup { get; set; } = null!;
         public virtual Module Module { get;set;  } = null!;
 

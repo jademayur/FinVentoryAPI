@@ -53,7 +53,8 @@ namespace FinVentoryAPI.Services.Implementations
                 return "Role not found";
 
             role.RoleName = dto.RoleName;
-            role.IsActive = dto.IsActive;   
+            role.IsActive = dto.IsActive;
+            role.HasFullAccess = dto.HasFullAccess;
 
             await _context.SaveChangesAsync();
 

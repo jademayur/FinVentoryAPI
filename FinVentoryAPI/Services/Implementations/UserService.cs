@@ -21,11 +21,20 @@ namespace FinVentoryAPI.Services.Implementations
             if (await _context.Users.AnyAsync(x => x.Email == dto.Email))
                 throw new InvalidOperationException("Email already exists");
 
+            // Username = email local-part (deduped) — login identifier per spec B1
+            var baseUsername = dto.Email.Contains('@')
+                ? dto.Email[..dto.Email.IndexOf('@')].ToLowerInvariant()
+                : dto.Email.ToLowerInvariant();
+            var username = baseUsername;
+            for (int i = 2; await _context.Users.AnyAsync(x => x.Username == username); i++)
+                username = $"{baseUsername}_{i}";
+
             var user = new User
             {
+                Username = username,
                 FullName = dto.FullName,
                 Email = dto.Email,
-                PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
+                PasswordHash = PasswordHasher.Hash(dto.Password),
                 Mobile = dto.Mobile,
                 RoleId = dto.roleId
             };
