@@ -35,9 +35,9 @@ namespace FinVentoryAPI.Entities
         public string? Remarks { get; set; }
         public bool IsDeleted { get; set; }
         public bool IsActive { get; set; } = true;
-        public long? CreatedBy { get; set; }
+        public int? CreatedBy { get; set; }
         public DateTime CreatedDate { get; set; }
-        public long? ModifiedBy { get; set; }
+        public int? ModifiedBy { get; set; }
         public DateTime? ModifiedDate { get; set; }
 
         // Navigation
