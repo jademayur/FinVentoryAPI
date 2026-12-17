@@ -124,5 +124,20 @@ namespace FinVentoryAPI.Controllers
                 return StatusCode(500, new { message = ex.Message });
             }
         }
+
+        // PATCH api/salesreturn/5/confirm  (submit for approval when enabled)
+        [HttpPatch("{id:int}/confirm")]
+        public async Task<IActionResult> Confirm(int id)
+        {
+            try
+            {
+                await _service.ConfirmAsync(id);
+                return NoContent();
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
     }
 }

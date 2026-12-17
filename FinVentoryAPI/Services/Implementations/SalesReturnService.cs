@@ -189,7 +189,14 @@ namespace FinVentoryAPI.Services.Implementations
         }
 
         // ════════════════════════════════════════════════════
-        // UPDATE
+        // Editable/deletable — Draft · PendingApproval_L* · Rejected.
+        // Confirmed / Cancelled stay locked.
+        private static bool IsEditableStatus(string status) =>
+            status == "Draft" ||
+            status == "Rejected" ||
+            status.StartsWith("PendingApproval_L");
+
+        // UPDATE  (Draft · PendingApproval_L* · Rejected)
         // ════════════════════════════════════════════════════
         public async Task<bool> UpdateAsync(int id, UpdateSalesReturnMainDto dto)
         {
@@ -208,8 +215,8 @@ namespace FinVentoryAPI.Services.Implementations
                     !x.IsDeleted);
 
             if (main == null) return false;
-            if (main.Status != "Draft")
-                throw new Exception("Only Draft returns can be updated.");
+            if (!IsEditableStatus(main.Status))
+                throw new Exception("Only Draft, pending-approval or rejected returns can be updated.");
 
             var oldValues = new { main.ReturnNo, main.BusinessPartnerId, main.NetTotal, main.Status };
 
@@ -261,6 +268,8 @@ namespace FinVentoryAPI.Services.Implementations
                 main.SalesAccountId = dto.SalesAccountId;
                 main.RoundOff = dto.RoundOff;
                 main.Remarks = dto.Remarks;
+                // Pending/rejected returns re-enter the approval flow on save.
+                main.Status = "Draft";
                 main.ModifiedBy = userId;
                 main.ModifiedDate = DateTime.UtcNow;
                 main.SalesStateCode = dto.SalesStateCode;
@@ -413,7 +422,7 @@ namespace FinVentoryAPI.Services.Implementations
         }
 
         // ════════════════════════════════════════════════════
-        // DELETE
+        // DELETE  (Draft · PendingApproval_L* · Rejected)
         // ════════════════════════════════════════════════════
         public async Task<bool> DeleteAsync(int id)
         {
@@ -433,8 +442,8 @@ namespace FinVentoryAPI.Services.Implementations
                     !x.IsDeleted);
 
             if (main == null) return false;
-            if (main.Status != "Draft")
-                throw new Exception("Only Draft returns can be deleted.");
+            if (!IsEditableStatus(main.Status))
+                throw new Exception("Only Draft, pending-approval or rejected returns can be deleted.");
 
             var oldValues = new { main.ReturnNo, main.BusinessPartnerId, main.NetTotal, main.Status };
 
@@ -490,9 +499,9 @@ namespace FinVentoryAPI.Services.Implementations
             if (main.Status != "Draft")
                 throw new Exception("Only Draft returns can be confirmed.");
 
-            // Check if approval is required
-            var approvalRequired = await _companyConfigService.GetValueAsync(companyId, "ApprovalRequired_SalesReturn");
-            if (approvalRequired?.ToLower() == "true")
+            // Master toggle (ApprovalSystemEnabled) + per-document toggle
+            var approvalRequired = await _approvalService.IsApprovalRequiredAsync(companyId, "SalesReturn");
+            if (approvalRequired)
             {
                 await _approvalService.SubmitForApprovalAsync("SalesReturn", id);
                 return true;
@@ -1040,13 +1049,20 @@ namespace FinVentoryAPI.Services.Implementations
         // ════════════════════════════════════════════════════
         // PRIVATE — Account Ledger
         // ════════════════════════════════════════════════════
+        private async Task<int?> GetRoundOffAccountIdAsync(int companyId)
+        {
+            var value = await _companyConfigService.GetValueAsync(companyId, "Default.RoundOffAccount");
+            return int.TryParse(value, out var id) && id > 0 ? id : null;
+        }
+
         private async Task PostAccountLedgerAsync(SalesReturnMain main, bool isReversal)
         {
             var bp = main.BusinessPartner
                 ?? await _context.BusinessPartners
                     .FirstOrDefaultAsync(x => x.BusinessPartnerId == main.BusinessPartnerId);
             if (bp == null) return;
-            var lines = BuildAccountLedgerLines(main, bp, isReversal);
+            var roundOffAccountId = await GetRoundOffAccountIdAsync(main.CompanyId);
+            var lines = BuildAccountLedgerLines(main, bp, isReversal, roundOffAccountId);
             await _accountLedger.AddEntriesAsync(
                 companyId: main.CompanyId, financialYearId: main.FinYearId,
                 date: main.ReturnDate, voucherType: "Sales Return",
@@ -1059,7 +1075,8 @@ namespace FinVentoryAPI.Services.Implementations
                 ?? await _context.BusinessPartners
                     .FirstOrDefaultAsync(x => x.BusinessPartnerId == main.BusinessPartnerId);
             if (bp == null) return;
-            var lines = BuildAccountLedgerLines(main, bp, isReversal: false);
+            var roundOffAccountId = await GetRoundOffAccountIdAsync(main.CompanyId);
+            var lines = BuildAccountLedgerLines(main, bp, isReversal: false, roundOffAccountId);
             await _accountLedger.UpdateEntriesAsync(
                 companyId: main.CompanyId, financialYearId: main.FinYearId,
                 date: main.ReturnDate, voucherType: "Sales Return",
@@ -1067,7 +1084,7 @@ namespace FinVentoryAPI.Services.Implementations
         }
 
         private List<AccountLedgerLineDto> BuildAccountLedgerLines(
-            SalesReturnMain main, BusinessPartner bp, bool isReversal)
+            SalesReturnMain main, BusinessPartner bp, bool isReversal, int? roundOffAccountId)
         {
             var lines = new List<AccountLedgerLineDto>
             {
@@ -1113,6 +1130,20 @@ namespace FinVentoryAPI.Services.Implementations
                 AddTaxLines(t => t.CGSTPostingAccountId, t => t.CGSTAmount, "CGST");
                 AddTaxLines(t => t.SGSTPostingAccountId, t => t.SGSTAmount, "SGST");
                 AddTaxLines(t => t.CessPostingAccountId, t => t.CessAmount, "Cess");
+            }
+
+            if (main.RoundOff != 0 && roundOffAccountId is > 0)
+            {
+                // Round-off balances NetTotal rounding: opposite side of the party line
+                bool credit = (main.RoundOff < 0) != isReversal;
+                lines.Add(new AccountLedgerLineDto
+                {
+                    AccountId = roundOffAccountId!.Value,
+                    BusinessPartnerId = null,
+                    Debit = credit ? 0 : Math.Abs(main.RoundOff),
+                    Credit = credit ? Math.Abs(main.RoundOff) : 0,
+                    Remarks = $"Round Off - Sales Return: {main.ReturnNo}"
+                });
             }
             return lines;
         }
